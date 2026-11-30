@@ -5,7 +5,10 @@ including nested section/sub-section text — stored as a JSON blob. Used as the
 universe of policies and procedures matched against regulatory alerts/records for
 recommendation and confidence scoring.
 
-policy_core_id, version_num, versn.versStatCde (filtered to PUBL), versn.versActlPublDt,
-snapshot_time, region, policyDocType, policyRiskTypePrimary,
-policyApplication.riskTxnmyL2Text, policyTitle, policyPurpose_clean, policyText_clean,
-segment_text, termdef_text (where present)
+Inner JSON fields — KEYS["policy"]:
+
+policy_core_id, procedure_core_id, version_num, policyApplication, plcyCoreId, policyTitle,
+versn.versStatCde, policyText, policyPurpose, sgmntText, sgmntTitlText, sgmntDispInd,
+dispSortOrdrNum, sortOrdrNum, sgmntReasonText, procedureApplication, procCoreId,
+procedureTitle, procVersnStatCde, procedureText, procSgmntText, procSgmntTitlText,
+procSgmntDispInd, procDispSortOrdrNum, procSortOrdrNum, procSgmntReasonText
