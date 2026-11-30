@@ -12,3 +12,64 @@ versn.versStatCde, policyText, policyPurpose, sgmntText, sgmntTitlText, sgmntDis
 dispSortOrdrNum, sortOrdrNum, sgmntReasonText, procedureApplication, procCoreId,
 procedureTitle, procVersnStatCde, procedureText, procSgmntText, procSgmntTitlText,
 procSgmntDispInd, procDispSortOrdrNum, procSortOrdrNum, procSgmntReasonText
+
+
+import json, re
+import pandas as pd
+from collections import Counter, defaultdict
+
+SRC = {
+    "policy_local":  "/home/jovyan/codes/Policies/hk_policy_26_SEP.parquet",
+    "policy_global": "/home/jovyan/codes/Policies/global_policy_26_SEP.parquet",
+    "procedure":     "/home/jovyan/codes/Policies/global_procedure_26_SEP.parquet",
+}
+
+DATE_HINT = re.compile(r"(dt|date|publ|actl|time|efctv|expir|snapshot)", re.I)
+
+def _walk(o, path=""):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            yield from _walk(v, f"{path}.{k}" if path else str(k))
+    elif isinstance(o, list):
+        for i, v in enumerate(o):
+            yield from _walk(v, f"{path}[{i}]")
+    else:
+        yield path, o
+
+for label, fp in SRC.items():
+    df = pd.read_parquet(fp)
+    print(f"\n===== {label} — {len(df)} rows =====")
+
+    # 1. outer-table columns that look date-like (e.g. snapshot_time)
+    for c in df.columns:
+        if DATE_HINT.search(c):
+            print(f"  outer column '{c}':  min={df[c].min()}   max={df[c].max()}")
+
+    # 2. raw 'versn' node from one sample doc -- see the real nested field names
+    sample = df["json_data"].dropna().iloc[0]
+    doc = json.loads(sample) if isinstance(sample, str) else sample
+    print(f"  sample versn node: {json.dumps(doc.get('versn'), indent=2, default=str)[:800]}")
+
+    # 3. aggregate every date-like field found anywhere in json_data, across ALL rows
+    date_values = defaultdict(list)
+    status_counts = Counter()
+    for raw in df["json_data"].dropna():
+        try:
+            d = json.loads(raw) if isinstance(raw, str) else raw
+        except Exception:
+            continue
+        for path, val in _walk(d):
+            if DATE_HINT.search(path) and val not in (None, ""):
+                date_values[path].append(str(val))
+        # also track version-status distribution while we're in here
+        versn = d.get("versn")
+        if isinstance(versn, list):
+            for v in versn:
+                status_counts[str(v.get("versStatCde") or v.get("procVersnStatCde"))] += 1
+        elif isinstance(versn, dict):
+            status_counts[str(versn.get("versStatCde") or versn.get("procVersnStatCde"))] += 1
+
+    print(f"  versStatCde distribution: {dict(status_counts)}")
+    print("  date-like fields found (min / max / count):")
+    for path, vals in sorted(date_values.items(), key=lambda kv: -len(kv[1])):
+        print(f"    {path:35s}  min={min(vals)!r}  max={max(vals)!r}  (n={len(vals)})")
