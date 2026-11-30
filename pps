@@ -1,0 +1,11 @@
+Global Policies, Procedures and Standards (GPPS) — HSBC's internal repository of published
+policy and procedure documents, held in BigQuery (aa_hsbc_gpps_gpps_policy;
+aa_hsbc_gpps_gpps_procedure). One row per document version, with full document content —
+including nested section/sub-section text — stored as a JSON blob. Used as the candidate
+universe of policies and procedures matched against regulatory alerts/records for
+recommendation and confidence scoring.
+
+policy_core_id, version_num, versn.versStatCde (filtered to PUBL), versn.versActlPublDt,
+snapshot_time, region, policyDocType, policyRiskTypePrimary,
+policyApplication.riskTxnmyL2Text, policyTitle, policyPurpose_clean, policyText_clean,
+segment_text, termdef_text (where present)
