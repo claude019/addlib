@@ -1,0 +1,22 @@
+1. BQ table/view names
+GPPS policy and procedure documents originate from BigQuery base tables aa_hsbc_gpps_gpps_policy and aa_hsbc_gpps_gpps_procedure. The pipeline pulls three extracts from these: policy_local (country-scoped policies), policy_global (global policies), and procedure (a single global table — GPPS does not maintain country-local procedure tables, so procedures are 100% global-scoped by design).
+
+2. Conditions to identify eligible records
+A record is eligible only if its version status field starts with PUBL (published). Of the published versions for a given document, only the highest version_num is kept — draft/withdrawn/superseded versions are dropped.
+
+3. Text fields to be considered
+Policy: policyTitle, policyText, policyPurpose, sgmntText, sgmntTitlText. Procedure: procedureTitle, procedureText, procSgmntText, procSgmntTitlText.
+
+4. Data transformation logic (if required)
+
+Published-only filter, then de-duplicated to the highest version_num per document core_id.
+Document content is parsed out of the nested JSON blob into one row per visible, numbered section/sub-section (a visible section with no numbered sub-sections counts as one row); non-displayed/suppressed segments (sgmntDispInd = "N") are flagged separately rather than treated as ordinary content.
+Flag before this goes in as final: whether a policy appearing in both the local and global tables is collapsed to a single row is something I'd confirm against the code directly rather than state as settled — worth a quick check before it's written up as fact.
+
+5. Logic/rule for combining text field content
+Per document, the retrieval unit is the section/sub-section level. Each unit's combined text = its segment text field (sgmntText/procSgmntText), with a label built from the section/sub-section number and title (e.g. "2.1 | Governance Oversight") attached so the citation stays traceable back to the exact clause.
+
+6. Field names for source identifiers/metadata to retain
+doc_id (core_id, prefixed POL-/PROC- to keep policy and procedure IDs distinct), doc_type, doc_title, scope (GLOBAL / LOCAL-to-country), version_num, section_no, section_title, subsection_no, subsection_title.
+
+Embedding details table — row 1, Embedding model name: gemini-embedding-001
