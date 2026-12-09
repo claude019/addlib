@@ -1,0 +1,271 @@
+# =====================================================================================
+# STANDALONE NOTEBOOK: Enriched SME Review Pack Generator (GPPS Policy/Procedure)
+# Reads everything fresh from disk. Does NOT read from, write to, or depend on any live
+# kernel state of Notebook 1 or Notebook 2 -- safe to run on its own, any time after
+# Notebook 1 has completed for the target country (Notebook 2's audit is optional --
+# used if present, see CELL 4).
+# =====================================================================================
+
+# ============================== CELL 0: SETTINGS ====================================
+# The ONLY cell you should need to edit per country / per run.
+import os, re, json
+import pandas as pd
+import numpy as np
+import openpyxl
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+COUNTRY = "HK"
+
+# Notebook 1's own RUN_DIR for this country (see ia-policy-procedure-notebook-full-code.md
+# per-country settings table) -- this script only READS from it, never writes into it.
+NB1_RUN_DIR = f"/home/jovyan/GPPS/{COUNTRY}/output/ia_policy_procedure_{COUNTRY}/production_run_v1"
+
+# Notebook 2 writes its audit outputs under NB1_RUN_DIR/audit. This script reads
+# audit_pairs.parquet from there IF it exists (preferred -- gives reviewer-confirmed
+# CONFIRMED/DISPUTED/POSSIBLE_MISS/CORRECT_REJECTION labels). If Notebook 2 hasn't been
+# run yet for this country, it falls back to Notebook 1's pairs alone (CELL 4).
+NB2_AUDIT_DIR = f"{NB1_RUN_DIR}/audit"
+
+# Country-specific Rapid2 extract carrying RISK_STEWARD_AREA_NAME (confirmed columns as
+# of 2026-12-09: INDICATOR, RECORD_CATEGORY_CODE, RECORD_STATUS_CODE, RECORD_STATUS,
+# REGULATOR_CODE, RISK_STEWARD_AREA_CODE, RISK_STEWARD_AREA_NAME, RECORD_THEME_CODES,
+# RECORD_THEME(S), ..., RECORD_ID). Naming pattern: Rapid2_REGDEV_{COUNTRY}_2020_2025.parquet.
+RAPID2_PATH = f"/home/jovyan/data/GPPS/{COUNTRY.lower()}/Rapid2_REGDEV_{COUNTRY}_2020_2025.parquet"
+
+# This script's own, separate output -- a new file, never overwrites anything Notebook 1/2 write.
+OUTPUT_DIR   = NB2_AUDIT_DIR                      # fine to share the folder; nothing here is read by NB1/NB2
+OUTPUT_PATH  = f"{OUTPUT_DIR}/sme_pack_full_context_with_steward.xlsx"
+SME_KEY_PATH = f"{OUTPUT_DIR}/sme_key_with_steward.parquet"
+
+SME_PACK_SIZE = 200
+SEED = 7
+MAX_RECORD_CHARS  = 4000
+MAX_SECTION_CHARS = 6000
+MAX_FULLDOC_CHARS = 8000
+INCLUDE_FULL_DOC_TEXT = True
+
+# Same stratified design as Notebook 2's Cell 5 (v1 and v2) -- used when audit_pairs.parquet
+# (Notebook 2's output) is found; see CELL 4 for the no-audit fallback.
+STRATA = [("IMPACTED", "CONFIRMED", 0.20), ("IMPACTED", "DISPUTED", 0.15),
+          ("POSSIBLE_IMPACT", "CONFIRMED", 0.15), ("POSSIBLE_IMPACT", "DISPUTED", 0.15),
+          ("REJ", "POSSIBLE_MISS", 0.15), ("REJ", "CORRECT_REJECTION", 0.10),
+          ("SCOPE_REVIEW", None, 0.10)]
+LINK_STRATA = ["IMPACTED", "POSSIBLE_IMPACT", "SCOPE_REVIEW"]
+
+print(f"country: {COUNTRY}")
+print(f"NB1_RUN_DIR  : {NB1_RUN_DIR}")
+print(f"NB2_AUDIT_DIR: {NB2_AUDIT_DIR}  (audit_pairs.parquet used if present)")
+print(f"RAPID2_PATH  : {RAPID2_PATH}")
+print(f"output       : {OUTPUT_PATH}")
+
+# ============================== CELL 1: LOAD INPUTS (read-only) =====================
+def N(x):
+    """Same ID-normalizer as Notebook 1/2: upper-cases, strips a trailing float '.0'."""
+    s = str(x).strip().upper()
+    return re.sub(r"\.0+$", "", s) if re.fullmatch(r"\d+\.0+", s) else s
+
+def _need(path, what):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{what} not found at: {path}\n"
+                                 f"-> confirm Notebook 1 has completed for {COUNTRY}, and that "
+                                 f"NB1_RUN_DIR in CELL 0 is correct.")
+    return path
+
+UNITS  = pd.read_parquet(_need(f"{NB1_RUN_DIR}/units.parquet",          "Notebook 1 units.parquet"))
+ALERTS = pd.read_parquet(_need(f"{NB1_RUN_DIR}/alerts.parquet",         "Notebook 1 alerts.parquet"))
+SCOPE  = pd.read_parquet(_need(f"{NB1_RUN_DIR}/document_scope.parquet", "Notebook 1 document_scope.parquet"))
+PAIRS  = pd.read_parquet(_need(f"{NB1_RUN_DIR}/ia_pp_pairs.parquet",    "Notebook 1 ia_pp_pairs.parquet"))
+
+AUDIT_PAIRS_PATH = f"{NB2_AUDIT_DIR}/audit_pairs.parquet"
+HAVE_AUDIT = os.path.exists(AUDIT_PAIRS_PATH)
+A_AUDIT = pd.read_parquet(AUDIT_PAIRS_PATH) if HAVE_AUDIT else None
+
+print(f"units {len(UNITS):,} | alerts {len(ALERTS):,} | document_scope {len(SCOPE):,} | "
+      f"ia_pp_pairs {len(PAIRS):,} | audit_pairs "
+      f"{'found (' + format(len(A_AUDIT), ',') + ' rows)' if HAVE_AUDIT else 'NOT found -- using Notebook-1-only strata (CELL 4)'}")
+
+# ============================== CELL 2: BUILD LOOKUPS ================================
+# ATEXT/ATITLE/META/DOC_TEXT/DOC_TITLE/DOC_SCOPE/UNIT_INFO -- built here directly from the
+# parquet files above, not copied from any in-kernel NB1/NB2 dict (this also settles the
+# previously-open question of what key UNIT_INFO[...] stores text under: here, it's ours).
+
+# alerts.parquet columns, confirmed from Notebook 1's own hand-off code: alert, title, text, meta (json string)
+ALERTS["alert"] = ALERTS.alert.map(N)
+ATEXT  = dict(zip(ALERTS.alert, ALERTS.text))
+ATITLE = dict(zip(ALERTS.alert, ALERTS.title))
+META   = {a: (json.loads(m) if isinstance(m, str) and m else {}) for a, m in zip(ALERTS.alert, ALERTS.meta)}
+
+# document_scope.parquet: one row per doc_id with the Cell-2 jurisdiction scope (GLOBAL /
+# LOCAL_COUNTRY / LOCAL_OTHER) -- NOT units.parquet's own 'scope' column, which is only
+# which BigQuery table (local/global) a document's text came from. Column names detected
+# flexibly since the literal names in this file haven't been confirmed yet -- print SCOPE.columns
+# if this assertion ever fails.
+_scope_id_col  = next(c for c in ("doc_id", "DOC_ID") if c in SCOPE.columns)
+_scope_val_col = next(c for c in ("scope", "SCOPE", "document_scope") if c in SCOPE.columns)
+DOC_SCOPE = dict(zip(SCOPE[_scope_id_col].map(N), SCOPE[_scope_val_col]))
+
+UNITS["doc_id"] = UNITS.doc_id.map(N)
+DOC_TITLE = UNITS.drop_duplicates("doc_id").set_index("doc_id")["doc_title"].to_dict()
+
+def _gpps_label(row):
+    lab = str(row.section_no or row.section_title or "").strip()
+    if row.subsection_no:
+        lab = f"{lab}.{row.subsection_no}" if lab else str(row.subsection_no)
+    title = row.subsection_title or row.section_title or ""
+    return f"{lab} | {title}".strip(" |") if title else lab
+
+UNIT_INFO, _doc_text_parts = {}, {}
+for r in UNITS.itertuples():
+    UNIT_INFO[r.unit_id] = {"gpps_label": _gpps_label(r), "text": r.text}
+    _doc_text_parts.setdefault(r.doc_id, []).append(r.text)
+DOC_TEXT = {d: " ".join(parts) for d, parts in _doc_text_parts.items()}
+
+print(f"alerts resolved: {len(ATEXT):,} | documents resolved: {len(DOC_TEXT):,} | "
+      f"units resolved: {len(UNIT_INFO):,} | document_scope entries: {len(DOC_SCOPE):,}")
+
+# ============================== CELL 3: RISK_STEWARD_AREA_NAME (from Rapid2) =========
+RAPID2 = pd.read_parquet(_need(RAPID2_PATH, f"Rapid2 {COUNTRY} regulatory-development extract"))
+_rid_col = next(c for c in ("RECORD_ID", "RID") if c in RAPID2.columns)
+assert "RISK_STEWARD_AREA_NAME" in RAPID2.columns, (
+    f"RISK_STEWARD_AREA_NAME not found in {RAPID2_PATH} -- columns seen: {list(RAPID2.columns)}")
+
+RAPID2["_rid"] = RAPID2[_rid_col].map(N)
+STEWARD = (RAPID2.dropna(subset=["RISK_STEWARD_AREA_NAME"])
+                 .drop_duplicates("_rid")
+                 .set_index("_rid")["RISK_STEWARD_AREA_NAME"].to_dict())
+
+_alert_ids = set(ATEXT)
+_matched = sum(1 for a in _alert_ids if a in STEWARD)
+print(f"RISK_STEWARD_AREA_NAME matched for {_matched:,} / {len(_alert_ids):,} alerts "
+      f"({_matched / max(len(_alert_ids), 1):.1%}) via RECORD_ID join against {RAPID2_PATH}")
+if _matched < len(_alert_ids):
+    print(f"  unmatched RECORD_IDs (first 10): {sorted(_alert_ids - set(STEWARD))[:10]}")
+
+# ============================== CELL 4: STRATIFIED SAMPLE (PACK) =====================
+P = PAIRS.rename(columns={"RECORD_ID": "alert", "DOC_ID": "doc", "DOC_TYPE": "doc_type"}).copy()
+P["alert"] = P.alert.map(N)
+P["doc"]   = P.doc.map(N)
+if "final_decision" in P.columns:
+    P = P[P.final_decision != "ERROR"]
+
+if HAVE_AUDIT:
+    # Preferred path: Notebook 2 has run -- A_AUDIT carries 'stratum' (IMPACTED/POSSIBLE_IMPACT/
+    # SCOPE_REVIEW/REJ_*/PROBE) and 'label' (CONFIRMED/DISPUTED/POSSIBLE_MISS/CORRECT_REJECTION/
+    # NEEDS_SME), exactly as Notebook 2 Cell 4 builds them -- same design as its own Cell 5.
+    A = A_AUDIT.copy()
+    A["alert"] = A.alert.map(N)
+    A["doc"]   = A.doc.map(N)
+    pool, picks = A[A.stratum != "PROBE"], []
+    for s, lab, w in STRATA:
+        g = pool[pool.stratum.str.startswith(s)] if s == "REJ" else pool[pool.stratum == s]
+        if lab:
+            g = g[g.label == lab]
+        picks.append(g.sample(min(len(g), int(SME_PACK_SIZE * w)), random_state=SEED)
+                      .assign(sme_stratum=f"{s}|{lab or 'ALL'}"))
+    PACK = pd.concat(picks).drop_duplicates(["alert", "doc"]).sample(frac=1, random_state=SEED).reset_index(drop=True)
+    PACK["decision_for_sheet"] = np.where(PACK.stratum.isin(LINK_STRATA), "LINKED", "NOT_LINKED")
+else:
+    # Fallback: Notebook 2 hasn't been run for this country yet -- strata come straight from
+    # Notebook 1's own impact_status (IMPACTED / POSSIBLE_IMPACT / NOT_IMPACTED), with no
+    # reviewer-confirmed CONFIRMED/DISPUTED/POSSIBLE_MISS split.
+    FALLBACK_WEIGHTS = {"IMPACTED": 0.35, "POSSIBLE_IMPACT": 0.30, "SCOPE_REVIEW": 0.10, "NOT_IMPACTED": 0.25}
+    picks = []
+    for band, w in FALLBACK_WEIGHTS.items():
+        g = P[P.impact_status == band]
+        if band == "NOT_IMPACTED":
+            # bias toward the highest-scored rejections (near misses) -- same spirit as
+            # Notebook 2's REJ_TOP_SCORE stratum, since an un-filtered random rejection sample
+            # is mostly uninteresting without an audit to pre-filter it.
+            g = g.sort_values("link_score", ascending=False).head(max(500, int(SME_PACK_SIZE * w * 5)))
+        picks.append(g.sample(min(len(g), int(SME_PACK_SIZE * w)), random_state=SEED).assign(sme_stratum=f"{band}|NO_AUDIT"))
+    PACK = pd.concat(picks).drop_duplicates(["alert", "doc"]).sample(frac=1, random_state=SEED).reset_index(drop=True)
+    PACK["stratum"] = PACK.impact_status
+    PACK["decision_for_sheet"] = np.where(
+        PACK.impact_status.isin(["IMPACTED", "POSSIBLE_IMPACT", "SCOPE_REVIEW"]), "LINKED", "NOT_LINKED")
+
+PACK["item"] = [f"SME-{i + 1:03d}" for i in range(len(PACK))]
+print(f"PACK: {len(PACK)} items | {'audit-based' if HAVE_AUDIT else 'Notebook-1-only (no audit found)'} strata")
+print(PACK.sme_stratum.value_counts().to_string())
+
+# ============================== CELL 5: ENRICHED SHEET ================================
+def _unit_text(doc_id, linked_units_str):
+    ids = [u for u in str(linked_units_str or "").split("; ") if u in UNIT_INFO]
+    if not ids:
+        return ""
+    return "\n\n".join(f"[{UNIT_INFO[u]['gpps_label']}] {UNIT_INFO[u]['text']}" for u in ids)
+
+def _record_metadata(alert):
+    m = META.get(alert, {})
+    return " | ".join(f"{k.upper()}: {v}" for k, v in m.items() if v)
+
+SHEET = pd.DataFrame({
+    "REVIEW_ID": PACK.item,
+    "RECORD_ID": PACK.alert,
+    "RISK_STEWARD_AREA_NAME": PACK.alert.map(lambda a: STEWARD.get(a, "")),
+    "DOC_TYPE": PACK.doc_type.str.upper(),
+    "DOC_ID": PACK.doc,
+    "RECORD_METADATA": PACK.alert.map(_record_metadata),
+    "RECORD_TITLE": PACK.alert.map(lambda a: ATITLE.get(a, "")),
+    "RECORD_TEXT": PACK.alert.map(lambda a: ATEXT.get(a, "")[:MAX_RECORD_CHARS]),
+    "DOCUMENT_TITLE": PACK.doc.map(lambda d: DOC_TITLE.get(d, "")),
+    "DOCUMENT_SCOPE": PACK.doc.map(lambda d: DOC_SCOPE.get(d, "")),
+    "DOCUMENT_SECTION_TEXT (cited)": PACK.apply(
+        lambda r: _unit_text(r.doc, r.linked_units)[:MAX_SECTION_CHARS], axis=1),
+    **({"DOCUMENT_FULL_TEXT": PACK.doc.map(lambda d: DOC_TEXT.get(d, "")[:MAX_FULLDOC_CHARS])}
+       if INCLUDE_FULL_DOC_TEXT else {}),
+    "SOLUTION_DECISION": PACK.decision_for_sheet,
+    "SOLUTION_CONFIDENCE_SCORE (0-10)": PACK.link_score,
+    "SOLUTION_IMPACT_TYPE": PACK.impact_type,
+    "SOLUTION_REASONING": PACK.reasoning,
+    "EVIDENCE_FROM_ALERT": PACK.evidence_from_alert,
+    "EVIDENCE_FROM_DOCUMENT": PACK.evidence_from_target,
+    "SECTIONS_CITED": PACK.linked_sections.fillna(""),
+    "sme_decision_YES_NO_UNSURE": "",
+    "sme_comment": "",
+})
+print(f"SHEET built: {len(SHEET)} rows, {len(SHEET.columns)} columns")
+print(f"RISK_STEWARD_AREA_NAME filled: {(SHEET.RISK_STEWARD_AREA_NAME != '').sum()} / {len(SHEET)}")
+
+# ============================== CELL 6: WRITE EXCEL (formatted) ======================
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+with pd.ExcelWriter(OUTPUT_PATH, engine="openpyxl") as xl:
+    pd.DataFrame({"Instructions": [
+        "For each row: do you agree with the SOLUTION_DECISION (LINKED / NOT_LINKED)?",
+        "Read RECORD_TEXT and DOCUMENT_SECTION_TEXT (cited) -- open DOCUMENT_FULL_TEXT or GPPS itself for more context.",
+        "Write YES, NO, or UNSURE in sme_decision_YES_NO_UNSURE. If NO, explain in sme_comment.",
+        "Return the completed file to RCAI&A."]}).to_excel(xl, sheet_name="Instructions", index=False)
+    for dtype, g in SHEET.groupby("DOC_TYPE"):
+        g.to_excel(xl, sheet_name=f"Review_{dtype.title()}", index=False)   # tabs split by Policy/Procedure
+
+wb = openpyxl.load_workbook(OUTPUT_PATH)
+SOLUTION_COLS = ["SOLUTION_DECISION", "SOLUTION_CONFIDENCE_SCORE (0-10)", "SOLUTION_IMPACT_TYPE", "SOLUTION_REASONING"]
+SME_COLS = ["sme_decision_YES_NO_UNSURE", "sme_comment"]
+for sheet_name in wb.sheetnames:
+    if sheet_name == "Instructions":
+        continue
+    ws = wb[sheet_name]
+    headers = [c.value for c in ws[1]]
+    ws.insert_rows(1)
+    for group, cols, fill in [("SOLUTION", SOLUTION_COLS, "D9D9D9"), ("SME FEEDBACK", SME_COLS, "C6E0B4")]:
+        idxs = [headers.index(c) + 1 for c in cols if c in headers]
+        if not idxs:
+            continue
+        lo, hi = min(idxs), max(idxs)
+        ws.merge_cells(start_row=1, start_column=lo, end_row=1, end_column=hi)
+        cell = ws.cell(row=1, column=lo, value=group)
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor=fill)
+        cell.alignment = Alignment(horizontal="center")
+        for c in range(lo, hi + 1):
+            ws.cell(row=2, column=c).fill = PatternFill("solid", fgColor=fill)
+    for c in range(1, len(headers) + 1):
+        ws.cell(row=2, column=c).font = Font(bold=True)
+    ws.freeze_panes = "A3"
+    for c in range(1, len(headers) + 1):
+        ws.column_dimensions[get_column_letter(c)].width = 28
+wb.save(OUTPUT_PATH)
+
+PACK[["item", "alert", "doc", "doc_type", "stratum", "sme_stratum", "link_score"]].to_parquet(SME_KEY_PATH, index=False)
+print(f"-> {OUTPUT_PATH} (send to SMEs)")
+print(f"-> {SME_KEY_PATH} (internal answer key -- never send)")
