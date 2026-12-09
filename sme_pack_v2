@@ -1,0 +1,250 @@
+# =====================================================================================
+# STANDALONE NOTEBOOK: Enriched SME Review Pack Generator (GPPS Policy/Procedure) -- v4
+# v4 changes: NO size limit (removed per your choice); targets ~100 records PER DOC TYPE
+# via independent stratified sampling (not a post-hoc split of one pooled sample); full
+# text throughout, no truncation.
+# =====================================================================================
+
+# ============================== CELL 0: SETTINGS ====================================
+import os, re, json
+import pandas as pd
+import numpy as np
+
+COUNTRY = "HK"
+
+NB1_RUN_DIR = f"/home/jovyan/GPPS/{COUNTRY}/output/ia_policy_procedure_{COUNTRY}/production_run_v1"
+NB2_AUDIT_DIR = f"{NB1_RUN_DIR}/audit"
+RAPID2_PATH = f"/home/jovyan/data/GPPS/{COUNTRY.lower()}/Rapid2_REGDEV_{COUNTRY}_2020_2025.parquet"
+
+OUTPUT_DIR      = NB2_AUDIT_DIR
+POLICY_PATH     = f"{OUTPUT_DIR}/sme_pack_policy_with_steward.xlsx"
+PROCEDURE_PATH  = f"{OUTPUT_DIR}/sme_pack_procedure_with_steward.xlsx"
+SME_KEY_PATH    = f"{OUTPUT_DIR}/sme_key_with_steward.parquet"
+
+SME_PACK_SIZE_PER_TYPE = 100   # target rows for EACH of Policy and Procedure (independent samples)
+SEED = 7
+# v4: no file-size limit -- full text throughout, size is printed for information only.
+
+STRATA = [("IMPACTED", "CONFIRMED", 0.25), ("IMPACTED", "DISPUTED", 0.20),
+          ("POSSIBLE_IMPACT", "CONFIRMED", 0.20), ("POSSIBLE_IMPACT", "DISPUTED", 0.15),
+          ("SCOPE_REVIEW", None, 0.10),
+          ("REJ", "POSSIBLE_MISS", 0.07), ("REJ", "CORRECT_REJECTION", 0.03)]
+LINK_STRATA = ["IMPACTED", "POSSIBLE_IMPACT", "SCOPE_REVIEW"]
+
+FALLBACK_WEIGHTS = {"IMPACTED": 0.45, "POSSIBLE_IMPACT": 0.35, "SCOPE_REVIEW": 0.10, "NOT_IMPACTED": 0.10}
+
+RC_LABEL = "Regulatory Compliance"
+RC_TARGET_SHARE = 0.70
+
+print(f"country: {COUNTRY}")
+print(f"NB1_RUN_DIR  : {NB1_RUN_DIR}")
+print(f"NB2_AUDIT_DIR: {NB2_AUDIT_DIR}  (audit_pairs.parquet used if present)")
+print(f"RAPID2_PATH  : {RAPID2_PATH}")
+print(f"outputs      : {POLICY_PATH} | {PROCEDURE_PATH}")
+
+# ============================== CELL 1: LOAD INPUTS (read-only) =====================
+def N(x):
+    s = str(x).strip().upper()
+    return re.sub(r"\.0+$", "", s) if re.fullmatch(r"\d+\.0+", s) else s
+
+def _need(path, what):
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"{what} not found at: {path}\n"
+                                 f"-> confirm Notebook 1 has completed for {COUNTRY}, and that "
+                                 f"NB1_RUN_DIR in CELL 0 is correct.")
+    return path
+
+UNITS  = pd.read_parquet(_need(f"{NB1_RUN_DIR}/units.parquet",          "Notebook 1 units.parquet"))
+ALERTS = pd.read_parquet(_need(f"{NB1_RUN_DIR}/alerts.parquet",         "Notebook 1 alerts.parquet"))
+SCOPE  = pd.read_parquet(_need(f"{NB1_RUN_DIR}/document_scope.parquet", "Notebook 1 document_scope.parquet"))
+PAIRS  = pd.read_parquet(_need(f"{NB1_RUN_DIR}/ia_pp_pairs.parquet",    "Notebook 1 ia_pp_pairs.parquet"))
+
+AUDIT_PAIRS_PATH = f"{NB2_AUDIT_DIR}/audit_pairs.parquet"
+HAVE_AUDIT = os.path.exists(AUDIT_PAIRS_PATH)
+A_AUDIT = pd.read_parquet(AUDIT_PAIRS_PATH) if HAVE_AUDIT else None
+
+print(f"units {len(UNITS):,} | alerts {len(ALERTS):,} | document_scope {len(SCOPE):,} | "
+      f"ia_pp_pairs {len(PAIRS):,} | audit_pairs "
+      f"{'found (' + format(len(A_AUDIT), ',') + ' rows)' if HAVE_AUDIT else 'NOT found -- using Notebook-1-only strata (CELL 4)'}")
+
+# ============================== CELL 2: BUILD LOOKUPS ================================
+ALERTS["alert"] = ALERTS.alert.map(N)
+ATEXT  = dict(zip(ALERTS.alert, ALERTS.text))
+ATITLE = dict(zip(ALERTS.alert, ALERTS.title))
+META   = {a: (json.loads(m) if isinstance(m, str) and m else {}) for a, m in zip(ALERTS.alert, ALERTS.meta)}
+
+_scope_id_col  = next(c for c in ("doc_id", "DOC_ID") if c in SCOPE.columns)
+_scope_val_col = next(c for c in ("scope", "SCOPE", "document_scope") if c in SCOPE.columns)
+DOC_SCOPE = dict(zip(SCOPE[_scope_id_col].map(N), SCOPE[_scope_val_col]))
+
+UNITS["doc_id"] = UNITS.doc_id.map(N)
+DOC_TITLE = UNITS.drop_duplicates("doc_id").set_index("doc_id")["doc_title"].to_dict()
+
+def _gpps_label(row):
+    lab = str(row.section_no or row.section_title or "").strip()
+    if row.subsection_no:
+        lab = f"{lab}.{row.subsection_no}" if lab else str(row.subsection_no)
+    title = row.subsection_title or row.section_title or ""
+    return f"{lab} | {title}".strip(" |") if title else lab
+
+UNIT_INFO = {}
+for r in UNITS.itertuples():
+    UNIT_INFO[r.unit_id] = {"gpps_label": _gpps_label(r), "text": r.text}
+
+print(f"alerts resolved: {len(ATEXT):,} | units resolved: {len(UNIT_INFO):,} | "
+      f"document_scope entries: {len(DOC_SCOPE):,}")
+
+# ============================== CELL 3: RISK_STEWARD_AREA_NAME (from Rapid2) =========
+RAPID2 = pd.read_parquet(_need(RAPID2_PATH, f"Rapid2 {COUNTRY} regulatory-development extract"))
+_rid_col = next(c for c in ("RECORD_ID", "RID") if c in RAPID2.columns)
+assert "RISK_STEWARD_AREA_NAME" in RAPID2.columns, (
+    f"RISK_STEWARD_AREA_NAME not found in {RAPID2_PATH} -- columns seen: {list(RAPID2.columns)}")
+
+RAPID2["_rid"] = RAPID2[_rid_col].map(N)
+STEWARD = (RAPID2.dropna(subset=["RISK_STEWARD_AREA_NAME"])
+                 .drop_duplicates("_rid")
+                 .set_index("_rid")["RISK_STEWARD_AREA_NAME"].to_dict())
+
+_alert_ids = set(ATEXT)
+_matched = sum(1 for a in _alert_ids if a in STEWARD)
+_rc_count = sum(1 for a in _alert_ids if STEWARD.get(a) == RC_LABEL)
+print(f"RISK_STEWARD_AREA_NAME matched for {_matched:,} / {len(_alert_ids):,} alerts "
+      f"({_matched / max(len(_alert_ids), 1):.1%}) | of which {RC_LABEL}: {_rc_count:,}")
+if _matched < len(_alert_ids):
+    print(f"  unmatched RECORD_IDs (first 10): {sorted(_alert_ids - set(STEWARD))[:10]}")
+
+# ============================== CELL 4: STRATIFIED SAMPLE -- ~100 PER DOC TYPE =======
+def _rc_biased_sample(g, n, seed):
+    n = max(0, min(n, len(g)))
+    if n == 0 or len(g) == 0:
+        return g.iloc[0:0]
+    is_rc = g["alert"].map(lambda a: STEWARD.get(a) == RC_LABEL)
+    g_rc, g_other = g[is_rc], g[~is_rc]
+    n_rc = min(len(g_rc), round(n * RC_TARGET_SHARE))
+    n_other = min(len(g_other), n - n_rc)
+    short = n - (n_rc + n_other)
+    if short > 0 and len(g_rc) > n_rc:
+        extra = min(short, len(g_rc) - n_rc); n_rc += extra; short -= extra
+    if short > 0 and len(g_other) > n_other:
+        n_other += min(short, len(g_other) - n_other)
+    parts = []
+    if n_rc:    parts.append(g_rc.sample(n_rc, random_state=seed))
+    if n_other: parts.append(g_other.sample(n_other, random_state=seed))
+    return pd.concat(parts) if parts else g.iloc[0:0]
+
+def _stratify_doctype(pool, dtype, have_audit):
+    """Stratified (+ RC-biased) sample of ~SME_PACK_SIZE_PER_TYPE rows, restricted to one doc
+    type FIRST -- so Policy and Procedure each get their own independent quota, rather than
+    splitting one pooled sample after the fact."""
+    sub = pool[pool.doc_type.str.upper() == dtype]
+    picks = []
+    if have_audit:
+        for s, lab, w in STRATA:
+            g = sub[sub.stratum.str.startswith(s)] if s == "REJ" else sub[sub.stratum == s]
+            if lab:
+                g = g[g.label == lab]
+            picks.append(_rc_biased_sample(g, int(SME_PACK_SIZE_PER_TYPE * w), SEED)
+                         .assign(sme_stratum=f"{s}|{lab or 'ALL'}"))
+    else:
+        for band, w in FALLBACK_WEIGHTS.items():
+            g = sub[sub.impact_status == band]
+            if band == "NOT_IMPACTED":
+                g = g.sort_values("link_score", ascending=False).head(max(250, int(SME_PACK_SIZE_PER_TYPE * w * 5)))
+            picks.append(_rc_biased_sample(g, int(SME_PACK_SIZE_PER_TYPE * w), SEED)
+                         .assign(sme_stratum=f"{band}|NO_AUDIT"))
+    d = pd.concat(picks).drop_duplicates(["alert", "doc"]).sample(frac=1, random_state=SEED).reset_index(drop=True)
+    return d
+
+P = PAIRS.rename(columns={"RECORD_ID": "alert", "DOC_ID": "doc", "DOC_TYPE": "doc_type"}).copy()
+P["alert"] = P.alert.map(N)
+P["doc"]   = P.doc.map(N)
+if "final_decision" in P.columns:
+    P = P[P.final_decision != "ERROR"]
+
+if HAVE_AUDIT:
+    A = A_AUDIT.copy()
+    A["alert"] = A.alert.map(N)
+    A["doc"]   = A.doc.map(N)
+    pool = A[A.stratum != "PROBE"]
+    POLICY_PACK    = _stratify_doctype(pool, "POLICY", True)
+    PROCEDURE_PACK = _stratify_doctype(pool, "PROCEDURE", True)
+    for d in (POLICY_PACK, PROCEDURE_PACK):
+        d["decision_for_sheet"] = np.where(d.stratum.isin(LINK_STRATA), "LINKED", "NOT_LINKED")
+else:
+    POLICY_PACK    = _stratify_doctype(P, "POLICY", False)
+    PROCEDURE_PACK = _stratify_doctype(P, "PROCEDURE", False)
+    for d in (POLICY_PACK, PROCEDURE_PACK):
+        d["stratum"] = d.impact_status
+        d["decision_for_sheet"] = np.where(
+            d.impact_status.isin(["IMPACTED", "POSSIBLE_IMPACT", "SCOPE_REVIEW"]), "LINKED", "NOT_LINKED")
+
+PACK = pd.concat([POLICY_PACK.assign(doc_type="policy"),
+                  PROCEDURE_PACK.assign(doc_type="procedure")], ignore_index=True)
+PACK["item"] = [f"SME-{i + 1:03d}" for i in range(len(PACK))]
+
+for name, d in [("POLICY", POLICY_PACK), ("PROCEDURE", PROCEDURE_PACK)]:
+    n_linked = (d.decision_for_sheet == "LINKED").sum() if len(d) else 0
+    n_rc = sum(1 for a in d.alert if STEWARD.get(a) == RC_LABEL) if len(d) else 0
+    print(f"{name}: {len(d)} / {SME_PACK_SIZE_PER_TYPE} target | "
+          f"linked {n_linked} ({n_linked / max(len(d), 1):.1%}) | "
+          f"{RC_LABEL} {n_rc} ({n_rc / max(len(d), 1):.1%})")
+    if len(d) < SME_PACK_SIZE_PER_TYPE:
+        print(f"  (below target -- one or more strata didn't have enough {name.lower()} rows to fill their quota)")
+    print(d.sme_stratum.value_counts().to_string())
+
+# ============================== CELL 5: ENRICHED SHEET (full text, no truncation) ====
+def _unit_text(doc_id, linked_units_str):
+    ids = [u for u in str(linked_units_str or "").split("; ") if u in UNIT_INFO]
+    if not ids:
+        return ""
+    return "\n\n".join(f"[{UNIT_INFO[u]['gpps_label']}] {UNIT_INFO[u]['text']}" for u in ids)
+
+def _record_metadata(alert):
+    m = META.get(alert, {})
+    return " | ".join(f"{k.upper()}: {v}" for k, v in m.items() if v)
+
+SHEET = pd.DataFrame({
+    "REVIEW_ID": PACK.item,
+    "RECORD_ID": PACK.alert,
+    "RISK_STEWARD_AREA_NAME": PACK.alert.map(lambda a: STEWARD.get(a, "")),
+    "DOC_TYPE": PACK.doc_type.str.upper(),
+    "DOC_ID": PACK.doc,
+    "RECORD_METADATA": PACK.alert.map(_record_metadata),
+    "RECORD_TITLE": PACK.alert.map(lambda a: ATITLE.get(a, "")),
+    "RECORD_TEXT": PACK.alert.map(lambda a: ATEXT.get(a, "")),
+    "DOCUMENT_TITLE": PACK.doc.map(lambda d: DOC_TITLE.get(d, "")),
+    "DOCUMENT_SCOPE": PACK.doc.map(lambda d: DOC_SCOPE.get(d, "")),
+    "DOCUMENT_SECTION_TEXT (cited)": PACK.apply(lambda r: _unit_text(r.doc, r.linked_units), axis=1),
+    "SOLUTION_DECISION": PACK.decision_for_sheet,
+    "SOLUTION_CONFIDENCE_SCORE (0-10)": PACK.link_score,
+    "SOLUTION_REASONING": PACK.reasoning,
+    "EVIDENCE_FROM_ALERT": PACK.evidence_from_alert,
+    "EVIDENCE_FROM_DOCUMENT": PACK.evidence_from_target,
+    "SECTIONS_CITED": PACK.linked_sections.fillna(""),
+    "sme_decision_YES_NO_UNSURE": "",
+    "sme_comment": "",
+})
+SHEET["_rc_bucket"] = np.where(SHEET.RISK_STEWARD_AREA_NAME == RC_LABEL, "RC", "Others")
+print(f"SHEET built: {len(SHEET)} rows, {len(SHEET.columns)} columns (full text, no truncation, no size limit)")
+
+# ============================== CELL 6: WRITE -- one file per doc type, no size limit ====
+def _write_workbook(df, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with pd.ExcelWriter(path, engine="openpyxl") as xl:
+        pd.DataFrame({"Instructions": [
+            "For each row: do you agree with the SOLUTION_DECISION (LINKED / NOT_LINKED)?",
+            "Read RECORD_TEXT and DOCUMENT_SECTION_TEXT (cited) -- open GPPS itself for more context if needed.",
+            "Write YES, NO, or UNSURE in sme_decision_YES_NO_UNSURE. If NO, explain in sme_comment.",
+            "Return the completed file to RCAI&A."]}).to_excel(xl, sheet_name="Instructions", index=False)
+        for bucket, g in df.groupby("_rc_bucket"):
+            g.drop(columns=["_rc_bucket", "DOC_TYPE"]).to_excel(xl, sheet_name=f"Review_{bucket}", index=False)
+
+for dtype, path in [("POLICY", POLICY_PATH), ("PROCEDURE", PROCEDURE_PATH)]:
+    df_d = SHEET[SHEET.DOC_TYPE == dtype]
+    _write_workbook(df_d, path)
+    size_kb = os.path.getsize(path) / 1024
+    print(f"{dtype}: {len(df_d)} rows -> {path} ({size_kb:.1f} KB -- no size limit enforced)")
+    print(df_d.groupby("_rc_bucket").size().to_string())
+
+PACK[["item", "alert", "doc", "doc_type", "stratum", "sme_stratum", "link_score"]].to_parquet(SME_KEY_PATH, index=False)
+print(f"-> {SME_KEY_PATH} (internal answer key, {len(PACK)} rows -- never send)")
