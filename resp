@@ -1,0 +1,11 @@
+Hi,
+
+Quick update on the SME review pack.
+
+The original sme_pack.xlsx only carried the bare pairing info — alert title/text, GPPS doc type/ID/title/scope, and a section reference hint. It didn't include the policy/procedure text itself or any of the AI's output (decision, confidence score, reasoning), so the SME had no visibility into what the model actually found before forming their own view.
+
+I've enriched it to match the structure of the RGL/RSM SME pack. New fields added: RISK_STEWARD_AREA_NAME, full record metadata, the cited GPPS section text (and full document text as an option), plus the model's SOLUTION_DECISION, SOLUTION_CONFIDENCE_SCORE, SOLUTION_IMPACT_TYPE, SOLUTION_REASONING, and the evidence quotes from both the alert and the document. It's now a verification-style review — the SME sees exactly what the AI decided and can confirm or challenge it — rather than a blind one.
+
+Sabyasachi has reviewed the output structure, and we're on track to get the full SME file built and ready to send out.
+
+Thanks
