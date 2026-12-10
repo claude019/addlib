@@ -1,0 +1,49 @@
+# ============================== RECORD-ID PRESENCE CHECK (against the FULL universe) ====
+import re
+import pandas as pd
+
+def N(x):
+    s = str(x).strip().upper()
+    return re.sub(r"\.0+$", "", s) if re.fullmatch(r"\d+\.0+", s) else s
+
+# ---- INPUT: the record-ID list to check, one column per country ----
+IDS_PATH = "record_ids_to_check.xlsx"
+ids_df = pd.read_excel(IDS_PATH)
+
+# ---- Each country's FULL universe file -- alerts.parquet from that country's Notebook 1
+# run folder (NB1_RUN_DIR in the main notebook's CELL 0), NOT the sampled SME pack. Every
+# record loaded for that run has exactly one row here, keyed by the "alert" column. ----
+COUNTRY_ALERTS_FILE = {
+    "US": "/path/to/US/output/ia_policy_procedure_US/production_run_v1/alerts.parquet",
+    "UK": "/path/to/UK/output/ia_policy_procedure_UK/production_run_v1/alerts.parquet",
+    "HK": "/home/jovyan/GPPS/HK/output/ia_policy_procedure_HK/production_run_v1/alerts.parquet",
+}
+
+def load_all_record_ids(path):
+    df = pd.read_parquet(path)
+    col = "alert" if "alert" in df.columns else next(
+        c for c in df.columns if c.upper() in ("RECORD_ID", "ALERT"))
+    return set(df[col].map(N))
+
+results = []
+for country in ids_df.columns:
+    wanted = [N(v) for v in ids_df[country].dropna()]
+    if not wanted:
+        continue
+    path = COUNTRY_ALERTS_FILE.get(country)
+    if not path:
+        print(f"no alerts.parquet configured for {country} -- skipping {len(wanted)} ID(s)")
+        continue
+    all_ids = load_all_record_ids(path)
+    for rid in wanted:
+        results.append({"country": country, "record_id": rid, "found": rid in all_ids})
+
+report = pd.DataFrame(results)
+print(report.to_string(index=False))
+
+missing = report[~report.found]
+print(f"\n{len(missing)} / {len(report)} record ID(s) NOT found in the full alert universe:")
+print(missing.to_string(index=False) if len(missing) else "(none)")
+
+report.to_excel("record_id_check_report_full_universe.xlsx", index=False)
+print("\n-> record_id_check_report_full_universe.xlsx")
