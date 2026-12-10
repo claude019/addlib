@@ -268,3 +268,67 @@ print("=" * 70)
 print(pd.crosstab(SHEET.DOC_TYPE, SHEET.SOLUTION_DECISION, margins=True, margins_name="TOTAL").to_string())
 print()
 print(pd.crosstab(SHEET.DOC_TYPE, SHEET._rc_bucket, margins=True, margins_name="TOTAL").to_string())
+
+
+# ============================== CELL 8: SPLIT OUTPUT FILES INTO <90KB CHUNKS =========
+# Depends on CELL 6 (_write_workbook, SHEET, POLICY_PATH, PROCEDURE_PATH) already having run.
+# Leaves the original full-size files in place; writes additional sme_pack_<type>_with_steward_partN.xlsx
+# files alongside them, each kept under MAX_CHUNK_KB by a binary search on how many rows fit -- row
+# text length varies a lot (full, untruncated GPPS text), so a fixed row count per chunk would either
+# overshoot the cap or waste space; the search re-renders each candidate chunk to an in-memory buffer
+# (no throwaway files on disk) and only writes the real file once the row count is settled.
+import io
+
+MAX_CHUNK_KB = 90   # also added to CELL 0 if you're patching this in alongside the earlier settings
+
+def _workbook_size_kb(df_chunk, base_cols):
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as xl:
+        pd.DataFrame({"Instructions": [
+            "For each row: do you agree with the SOLUTION_DECISION (LINKED / NOT_LINKED)?",
+            "Read RECORD_TEXT and DOCUMENT_SECTION_TEXT (cited) -- open GPPS itself for more context if needed.",
+            "Write YES, NO, or UNSURE in sme_decision_YES_NO_UNSURE. If NO, explain in sme_comment.",
+            "Return the completed file to RCAI&A."]}).to_excel(xl, sheet_name="Instructions", index=False)
+        for bucket, g in df_chunk.groupby("_rc_bucket"):
+            g[base_cols].to_excel(xl, sheet_name=f"Review_{bucket}", index=False)
+    return len(buf.getvalue()) / 1024
+
+def _max_rows_within(df, start, limit_kb, base_cols):
+    n_remaining = len(df) - start
+    if n_remaining <= 0:
+        return 0
+    if _workbook_size_kb(df.iloc[start:start + 1], base_cols) > limit_kb:
+        return 1   # a single row already exceeds the limit -- can't split further, flagged by the caller
+    lo, hi = 1, n_remaining
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if _workbook_size_kb(df.iloc[start:start + mid], base_cols) <= limit_kb:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+def split_into_chunks(df, path, max_kb=MAX_CHUNK_KB):
+    base_cols = [c for c in df.columns if c not in ("_rc_bucket", "DOC_TYPE")]
+    root, ext = os.path.splitext(path)
+    chunks, start, n = [], 0, len(df)
+    while start < n:
+        take = _max_rows_within(df, start, max_kb, base_cols)
+        chunk_df = df.iloc[start:start + take]
+        chunk_path = f"{root}_part{len(chunks) + 1}{ext}"
+        _write_workbook(chunk_df, chunk_path)
+        size_kb = os.path.getsize(chunk_path) / 1024
+        chunks.append((chunk_path, len(chunk_df), size_kb))
+        start += take
+    return chunks
+
+print("=" * 70)
+print(f"SPLITTING OUTPUT FILES INTO <{MAX_CHUNK_KB}KB CHUNKS")
+print("=" * 70)
+for dtype, path in [("POLICY", POLICY_PATH), ("PROCEDURE", PROCEDURE_PATH)]:
+    df_d = SHEET[SHEET.DOC_TYPE == dtype].reset_index(drop=True)
+    chunks = split_into_chunks(df_d, path)
+    print(f"\n{dtype}: {len(df_d)} rows -> {len(chunks)} file(s)")
+    for p, rows, kb in chunks:
+        flag = "  <-- still over limit (single row too large to split further)" if kb > MAX_CHUNK_KB else ""
+        print(f"  {p}: {rows} rows, {kb:.1f} KB{flag}")
