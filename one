@@ -43,11 +43,35 @@ for country, ids in COUNTRY_RECORD_IDS.items():
         results.append({"country": country, "record_id": rid, "found": rid in all_ids})
 
 report = pd.DataFrame(results)
+
+# ---- Country-wise summary: "out of N we found M" ----
+summary = (report.groupby("country")
+                  .agg(total=("record_id", "count"), found=("found", "sum"))
+                  .reset_index())
+summary["found"] = summary["found"].astype(int)
+summary["missing"] = summary["total"] - summary["found"]
+
+print("=" * 50)
+print("COUNTRY-WISE SUMMARY")
+print("=" * 50)
+for _, row in summary.iterrows():
+    print(f"{row['country']}: out of {row['total']} we found {row['found']} "
+          f"(missing {row['missing']})")
+
+# ---- Tabular display: which record IDs were found, per country ----
+print("\n" + "=" * 50)
+print("FOUND RECORD IDs (by country)")
+print("=" * 50)
+found_table = report[report.found][["country", "record_id"]].reset_index(drop=True)
+print(found_table.to_string(index=False) if len(found_table) else "(none found)")
+
+# ---- Full detail: every ID checked, found or not ----
+print("\n" + "=" * 50)
+print("FULL DETAIL (every ID checked)")
+print("=" * 50)
 print(report.to_string(index=False))
 
-missing = report[~report.found]
-print(f"\n{len(missing)} / {len(report)} record ID(s) NOT found in the solution output:")
-print(missing.to_string(index=False) if len(missing) else "(none)")
-
 report.to_excel("record_id_check_report_solution_output.xlsx", index=False)
-print("\n-> record_id_check_report_solution_output.xlsx")
+summary.to_excel("record_id_check_summary_by_country.xlsx", index=False)
+print("\n-> record_id_check_report_solution_output.xlsx (full detail)")
+print("-> record_id_check_summary_by_country.xlsx (country-wise summary)")
