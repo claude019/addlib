@@ -1,0 +1,83 @@
+# ============================== LOCAL: COMBINE + FORMAT (run on your local machine) ====
+import os, glob, re
+import pandas as pd
+from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.utils import get_column_letter
+
+CHUNK_DIR = r"C:\Users\<you>\Downloads\sme_pack_chunks"   # folder the downloaded _partN.xlsx files land in
+
+OUTPUT_FILES = {
+    "POLICY":    os.path.join(CHUNK_DIR, "sme_pack_policy_with_steward_FINAL.xlsx"),
+    "PROCEDURE": os.path.join(CHUNK_DIR, "sme_pack_procedure_with_steward_FINAL.xlsx"),
+}
+
+def _part_number(path):
+    m = re.search(r"_part(\d+)\.xlsx$", path)
+    return int(m.group(1)) if m else 0
+
+def combine_chunks(dtype):
+    pattern = os.path.join(CHUNK_DIR, f"sme_pack_{dtype.lower()}_with_steward_part*.xlsx")
+    parts = sorted(glob.glob(pattern), key=_part_number)
+    if not parts:
+        raise FileNotFoundError(f"no chunk files found for {dtype} matching {pattern}")
+    rc_frames, other_frames = [], []
+    for p in parts:
+        xl = pd.ExcelFile(p)
+        if "Review_RC" in xl.sheet_names:
+            rc_frames.append(pd.read_excel(p, sheet_name="Review_RC"))
+        if "Review_Others" in xl.sheet_names:
+            other_frames.append(pd.read_excel(p, sheet_name="Review_Others"))
+    rc = pd.concat(rc_frames, ignore_index=True) if rc_frames else pd.DataFrame()
+    others = pd.concat(other_frames, ignore_index=True) if other_frames else pd.DataFrame()
+    print(f"{dtype}: {len(parts)} part file(s) -> RC {len(rc)} rows, Others {len(others)} rows "
+          f"({len(rc) + len(others)} total)")
+    return rc, others
+
+# -------- formatting (reintroduced now that the 90KB transfer constraint no longer applies) --------
+HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
+HEADER_FONT = Font(color="FFFFFF", bold=True)
+WRAP_COLS   = {"RECORD_METADATA", "RECORD_TITLE", "RECORD_TEXT", "DOCUMENT_TITLE", "DOCUMENT_SCOPE",
+               "DOCUMENT_SECTION_TEXT (cited)", "SOLUTION_REASONING", "EVIDENCE_FROM_ALERT",
+               "EVIDENCE_FROM_DOCUMENT", "SECTIONS_CITED", "sme_comment"}
+COL_WIDTHS  = {
+    "REVIEW_ID": 10, "RECORD_ID": 14, "RISK_STEWARD_AREA_NAME": 22, "DOC_ID": 16,
+    "RECORD_METADATA": 30, "RECORD_TITLE": 30, "RECORD_TEXT": 60, "DOCUMENT_TITLE": 30,
+    "DOCUMENT_SCOPE": 16, "DOCUMENT_SECTION_TEXT (cited)": 60, "SOLUTION_DECISION": 14,
+    "SOLUTION_CONFIDENCE_SCORE (0-10)": 14, "SOLUTION_REASONING": 40, "EVIDENCE_FROM_ALERT": 40,
+    "EVIDENCE_FROM_DOCUMENT": 40, "SECTIONS_CITED": 20, "sme_decision_YES_NO_UNSURE": 16, "sme_comment": 30,
+}
+
+def _format_sheet(ws, df):
+    for c_idx, col in enumerate(df.columns, start=1):
+        cell = ws.cell(row=1, column=c_idx)
+        cell.fill = HEADER_FILL
+        cell.font = HEADER_FONT
+        cell.alignment = Alignment(vertical="center", wrap_text=True)
+        ws.column_dimensions[get_column_letter(c_idx)].width = COL_WIDTHS.get(col, 18)
+        if col in WRAP_COLS:
+            for r_idx in range(2, df.shape[0] + 2):
+                ws.cell(row=r_idx, column=c_idx).alignment = Alignment(vertical="top", wrap_text=True)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+
+def write_formatted_workbook(rc, others, path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with pd.ExcelWriter(path, engine="openpyxl") as xl:
+        pd.DataFrame({"Instructions": [
+            "For each row: do you agree with the SOLUTION_DECISION (LINKED / NOT_LINKED)?",
+            "Read RECORD_TEXT and DOCUMENT_SECTION_TEXT (cited) -- open GPPS itself for more context if needed.",
+            "Write YES, NO, or UNSURE in sme_decision_YES_NO_UNSURE. If NO, explain in sme_comment.",
+            "Return the completed file to RCAI&A."]}).to_excel(xl, sheet_name="Instructions", index=False)
+        if len(rc):
+            rc.to_excel(xl, sheet_name="Review_RC", index=False)
+        if len(others):
+            others.to_excel(xl, sheet_name="Review_Others", index=False)
+        for sheet_name, df in [("Review_RC", rc), ("Review_Others", others)]:
+            if len(df):
+                _format_sheet(xl.sheets[sheet_name], df)
+    size_kb = os.path.getsize(path) / 1024
+    print(f"-> {path} ({size_kb:.1f} KB, RC {len(rc)} + Others {len(others)} = {len(rc) + len(others)} rows)")
+
+for dtype, out_path in OUTPUT_FILES.items():
+    rc, others = combine_chunks(dtype)
+    write_formatted_workbook(rc, others, out_path)
