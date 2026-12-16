@@ -1,0 +1,351 @@
+# =====================================================================
+# REGMAP DATA TEST CASES - RUNNER
+# =====================================================================
+import re, warnings
+from datetime import datetime
+import numpy as np
+import pandas as pd
+from google.cloud import bigquery
+from google.api_core.exceptions import NotFound
+
+warnings.filterwarnings("ignore", category=UserWarning)
+
+# ---------------------------------------------------------------------
+# 1. CONFIG
+# ---------------------------------------------------------------------
+ANALYTICS_PROJECT = "hsbc-12211200-cmlpwb-prod"
+DATA_PROJECT      = "hsbc-11545401-cmpdatcwrs1-prod"
+DATASET           = "rc_curated_prod"
+
+# Excel sheet -> candidate table prefixes (first one whose table exists is used)
+COUNTRY_CODES = {
+    "USA": ["us"],
+    "UK":  ["uk", "gb"],
+    "HK":  ["hk"],
+    "AU":  ["au"],
+}
+
+MAX_ROWS     = None     # set e.g. 500000 to cap very large tables
+SHOW_DETAILS = True     # print detail tables in the notebook
+TOP_N_PRINT  = 15
+BLANK        = "<BLANK>"
+
+# Manual column overrides if auto-resolution picks the wrong column:
+# {(table_suffix, field_key): "actual_column_name"}
+COLUMN_OVERRIDES = {}
+
+try:
+    bq_client
+except NameError:
+    bq_client = bigquery.Client(project=ANALYTICS_PROJECT)
+
+_TABLE_CACHE = {}
+
+# ---------------------------------------------------------------------
+# 2. TABLE LOADING
+# ---------------------------------------------------------------------
+def table_id(cc, suffix):
+    return f"{DATA_PROJECT}.{DATASET}.{cc}_hsbc_regmap_srm_{suffix}"
+
+def load_table(cc, suffix):
+    key = (cc, suffix)
+    if key in _TABLE_CACHE:
+        return _TABLE_CACHE[key]
+    tid = table_id(cc, suffix)
+    try:
+        bq_client.get_table(tid)
+    except NotFound:
+        _TABLE_CACHE[key] = None
+        return None
+    sql = f"SELECT * FROM `{tid}`" + (f" LIMIT {MAX_ROWS}" if MAX_ROWS else "")
+    df = bq_client.query(sql).to_dataframe()
+    df.columns = [c.lower() for c in df.columns]
+    _TABLE_CACHE[key] = df
+    print(f"   loaded {tid}  rows={len(df):,} cols={df.shape[1]}")
+    return df
+
+def load_for_country(ccs, suffix):
+    for cc in ccs:
+        df = load_table(cc, suffix)
+        if df is not None:
+            return cc, df
+    return None, None
+
+# ---------------------------------------------------------------------
+# 3. COLUMN RESOLUTION (token based; '!tok' = must NOT contain tok)
+# ---------------------------------------------------------------------
+def _risk(level, extra_not=("library", "control")):
+    ex = [f"!{x}" for x in extra_not]
+    return [["summary", "risk", "taxonomy", level] + ex,
+            ["summary", "risk", level] + ex,
+            ["risk", "taxonomy", level] + ex,
+            ["risk", level] + ex]
+
+FIELD_TOKENS = {
+    "regulator_code":     [["regulator_code"], ["regulator", "code"]],
+    "regulator_name":     [["regulator_name"], ["regulator", "name"]],
+    "regulation_id":      [["regulation_id"]],
+    "regulation_status":  [["regulation_status", "!summary"]],
+    "regulation_version": [["regulation_version"]],
+    "summary_id":         [["regulation_summary_id"], ["summary_id"]],
+    "summary_status":     [["regulation_summary_status"], ["summary_status"]],
+    "summary_version":    [["regulation_summary_version"], ["summary_version"]],
+    "sum_risk_l1":        _risk("l1"),
+    "sum_risk_l2":        _risk("l2"),
+    "sum_risk_l3":        _risk("l3"),
+    "sum_library_number": [["summary", "library", "risk", "id", "!l1", "!l2", "!control"],
+                           ["library", "risk", "id", "!l1", "!l2", "!control"],
+                           ["summary", "library", "number", "!l1", "!l2", "!control"],
+                           ["library", "number", "!l1", "!l2", "!control"]],
+    "sum_l1_library_no":  [["l1", "library", "control", "id"], ["l1", "library", "number"]],
+    "sum_l2_library_no":  [["l2", "library", "control", "id"], ["l2", "library", "number"]],
+    "risk_id":            [["risk_id", "!control", "!library", "!taxonomy", "!summary", "!instance"],
+                           ["risk", "id", "!control", "!library", "!taxonomy", "!summary", "!instance"]],
+    "l1_control_id":      [["l1", "control", "id", "!applicable", "!library"]],
+    "l2_control_id":      [["l2", "control", "id", "!applicable", "!library"]],
+    "applic_key":         [["applicability", "unique", "key"], ["applicability", "key"]],
+    "risk_instance_appl": [["risk", "instance", "applicable"], ["risk", "applicable"]],
+    "l1_ctrl_appl":       [["l1", "control", "instance", "applicable"], ["l1", "control", "applicable"]],
+    "l2_ctrl_appl":       [["l2", "control", "instance", "applicable"], ["l2", "control", "applicable"]],
+    "obligation_id":      [["obligation_id", "!library", "!risk", "!regulation_id"]],
+    "obligation_version": [["obligation_version"]],
+    "obligation_status":  [["obligation_status"]],
+    "obl_risk_l1":        _risk("l1", ("library",)),
+    "obl_risk_l2":        _risk("l2", ("library",)),
+    "obl_risk_l3":        _risk("l3", ("library",)),
+    "obl_library_risk":   [["obligation", "library", "risk", "id"], ["library", "risk", "id"]],
+}
+
+def find_col(df, suffix, field_key):
+    ov = COLUMN_OVERRIDES.get((suffix, field_key))
+    if ov:
+        return ov if ov in df.columns else None
+    for toks in FIELD_TOKENS[field_key]:
+        pos = [t for t in toks if not t.startswith("!")]
+        neg = [t[1:] for t in toks if t.startswith("!")]
+        hits = [c for c in df.columns if all(t in c for t in pos) and not any(n in c for n in neg)]
+        if hits:
+            return sorted(hits, key=len)[0]
+    return None
+
+# ---------------------------------------------------------------------
+# 4. TEST CASE DEFINITIONS (all 18 from the USA Test Cases sheet)
+#    kind = "distinct"      -> distinct values of each field + distinct ids per value
+#           "status_latest" -> distinct ids by status using each id's latest version
+# ---------------------------------------------------------------------
+T_REG, T_TAX, T_LIB, T_APP, T_RSK, T_OBL = (
+    "regulation_regulator", "summary_taxonomy", "summary_library_controls",
+    "summary_applicability", "summary_risk_controls", "obligation")
+
+TESTS = [
+    dict(tc=10,  grp=1, suffix=T_REG, kind="distinct", id="regulation_id",
+         fields=["regulator_code", "regulator_name"]),
+    dict(tc=11,  grp=1, suffix=T_REG, kind="status_latest", id="regulation_id",
+         status="regulation_status", version="regulation_version"),
+
+    dict(tc=24,  grp=2, suffix=T_TAX, kind="distinct", id="summary_id",
+         fields=["sum_risk_l1", "sum_risk_l2", "sum_risk_l3"]),
+    dict(tc=25,  grp=2, suffix=T_TAX, kind="status_latest", id="summary_id",
+         status="summary_status", version="summary_version"),
+    dict(tc=26,  grp=2, suffix=T_TAX, kind="distinct", id="summary_id",
+         fields=["sum_library_number"]),
+
+    dict(tc=49,  grp=3, suffix=T_LIB, kind="distinct", id="summary_id",
+         fields=["sum_risk_l1", "sum_risk_l2", "sum_risk_l3"]),
+    dict(tc=50,  grp=3, suffix=T_LIB, kind="status_latest", id="summary_id",
+         status="summary_status", version="summary_version"),
+    dict(tc=51,  grp=3, suffix=T_LIB, kind="distinct", id="summary_id",
+         fields=["sum_library_number", "sum_l1_library_no", "sum_l2_library_no"]),
+
+    dict(tc=75,  grp=4, suffix=T_APP, kind="distinct", id="summary_id",
+         fields=["sum_risk_l1", "sum_risk_l2", "sum_risk_l3"]),
+    dict(tc=76,  grp=4, suffix=T_APP, kind="status_latest", id="summary_id",
+         status="summary_status", version="summary_version"),
+    # 77/106: risk instance = applicability unique key + risk id
+    dict(tc=77,  grp=4, suffix=T_APP, kind="distinct", id=["applic_key", "risk_id"],
+         fields=["risk_instance_appl"]),
+
+    dict(tc=104, grp=5, suffix=T_RSK, kind="distinct", id="summary_id",
+         fields=["sum_risk_l1", "sum_risk_l2", "sum_risk_l3"]),
+    dict(tc=105, grp=5, suffix=T_RSK, kind="status_latest", id="summary_id",
+         status="summary_status", version="summary_version"),
+    dict(tc=106, grp=5, suffix=T_RSK, kind="distinct", id=["applic_key", "risk_id"],
+         fields=["risk_instance_appl"]),
+    # 107: L1 / L2 control instance = key + risk id + L1 (or L2) control id
+    dict(tc=107, grp=5, suffix=T_RSK, kind="distinct", id=["applic_key", "risk_id"],
+         fields=["l1_ctrl_appl", "l2_ctrl_appl"],
+         field_ids={"l1_ctrl_appl": ["applic_key", "risk_id", "l1_control_id"],
+                    "l2_ctrl_appl": ["applic_key", "risk_id", "l2_control_id"]}),
+
+    dict(tc=131, grp=6, suffix=T_OBL, kind="distinct", id="obligation_id",
+         fields=["obl_risk_l1", "obl_risk_l2", "obl_risk_l3"]),
+    dict(tc=132, grp=6, suffix=T_OBL, kind="status_latest", id="obligation_id",
+         status="obligation_status", version="obligation_version"),
+    dict(tc=133, grp=6, suffix=T_OBL, kind="distinct", id="obligation_id",
+         fields=["obl_library_risk"]),
+]
+
+# ---------------------------------------------------------------------
+# 5. ANALYSIS HELPERS
+# ---------------------------------------------------------------------
+def clean(s):
+    s = s.astype("string").fillna("").str.strip()
+    s = s.where(~s.str.lower().isin(["", "nan", "none", "null", "<na>"]), BLANK)
+    return s.astype(object)
+
+def make_id(df, cols):
+    out = clean(df[cols[0]])
+    for c in cols[1:]:
+        out = out + "|" + clean(df[c])
+    return out
+
+def dist_by_value(df, value_col, id_series):
+    tmp = pd.DataFrame({"value": clean(df[value_col]), "id": id_series})
+    return (tmp.groupby("value")
+               .agg(distinct_ids=("id", "nunique"), row_count=("id", "size"))
+               .reset_index()
+               .sort_values(["distinct_ids", "value"], ascending=[False, True])
+               .reset_index(drop=True))
+
+def latest_status(df, id_series, status_col, ver_col):
+    d = pd.DataFrame({"id": id_series, "status": clean(df[status_col]),
+                      "ver": pd.to_numeric(df[ver_col], errors="coerce")})
+    d = d[~d["id"].str.contains(BLANK, regex=False)]
+    note = ""
+    if d["ver"].notna().any():
+        d = d[d["ver"] == d.groupby("id")["ver"].transform("max")]
+    else:
+        note = "version not numeric - all rows used"
+    conflict_ids = int((d.groupby("id")["status"].nunique() > 1).sum())
+    out = (d.drop_duplicates(["id", "status"])
+             .groupby("status").agg(distinct_ids=("id", "nunique"))
+             .reset_index().sort_values("distinct_ids", ascending=False)
+             .reset_index(drop=True))
+    return out, conflict_ids, note
+
+def fmt_top(tbl, label_col, n=5):
+    return ", ".join(f"{r[label_col]} ({r['distinct_ids']})" for _, r in tbl.head(n).iterrows())
+
+# ---------------------------------------------------------------------
+# 6. EXECUTE ONE TEST
+# ---------------------------------------------------------------------
+OPTIONAL_KEYS = {"risk_id"}   # if not found, the id is built without it (noted in output)
+
+def execute_test(t, df, cc):
+    suffix = t["suffix"]
+    as_list = lambda x: [x] if isinstance(x, str) else list(x)
+    base_ids = as_list(t["id"])
+    field_ids = {f: as_list(v) for f, v in (t.get("field_ids") or {}).items()}
+
+    keys = set(base_ids) | set(t.get("fields") or []) | {t.get(k) for k in ("status", "version") if t.get(k)}
+    for v in field_ids.values():
+        keys |= set(v)
+    cols = {k: find_col(df, suffix, k) for k in keys}
+
+    notes = []
+    for k in list(cols):
+        if cols[k] is None and k in OPTIONAL_KEYS:
+            notes.append(f"{k} column not found - excluded from instance id")
+            cols.pop(k)
+            base_ids = [x for x in base_ids if x != k]
+            field_ids = {f: [x for x in v if x != k] for f, v in field_ids.items()}
+    missing = [k for k, v in cols.items() if v is None]
+    if missing:
+        return dict(status="COLUMN NOT FOUND", observed=f"Could not resolve: {missing}",
+                    fields_used=str(cols), blocks=[], avail=list(df.columns))
+
+    blocks, parts = [], []
+    base_cols = [cols[k] for k in base_ids]
+    base_series = make_id(df, base_cols)
+    total = base_series[~base_series.str.contains(BLANK, regex=False)].nunique()
+    parts.append(f"Total distinct {'+'.join(base_cols)}: {total:,}; rows: {len(df):,}")
+
+    if t["kind"] == "distinct":
+        for f in t["fields"]:
+            id_cols = [cols[k] for k in field_ids.get(f, base_ids)]
+            idn = "+".join(id_cols)
+            tbl = dist_by_value(df, cols[f], make_id(df, id_cols))
+            n_blank = tbl.loc[tbl["value"] == BLANK, "distinct_ids"].sum()
+            n_vals = int((tbl["value"] != BLANK).sum())
+            txt = f"{cols[f]} (by distinct {idn}): {n_vals:,} distinct values"
+            txt += f"; blank in {int(n_blank):,}" if n_blank else "; no blanks"
+            txt += f"; top: {fmt_top(tbl, 'value')}"
+            parts.append(txt)
+            blocks.append((f"{cols[f]} -> distinct {idn}", tbl))
+    else:
+        tbl, conflict, note = latest_status(df, base_series, cols[t["status"]], cols[t["version"]])
+        parts.append(f"Latest {cols[t['version']]} status split: {fmt_top(tbl, 'status', 10)}")
+        if conflict:
+            parts.append(f"WARNING: {conflict} ids have >1 status at latest version")
+        if note:
+            notes.append(note)
+        blocks.append((f"{'+'.join(base_cols)} by {cols[t['status']]} (latest version)", tbl))
+
+    parts += notes
+    return dict(status="EXECUTED", observed=" | ".join(parts),
+                fields_used=", ".join(f"{k}={v}" for k, v in cols.items()),
+                blocks=blocks, avail=[])
+
+# ---------------------------------------------------------------------
+# 7. RUN EVERYTHING
+# ---------------------------------------------------------------------
+def run_all(tests=TESTS, countries=COUNTRY_CODES):
+    summary, details = [], {}
+    for label, ccs in countries.items():
+        print(f"\n{'=' * 70}\nCOUNTRY: {label}\n{'=' * 70}")
+        for t in tests:
+            cc, df = load_for_country(ccs, t["suffix"])
+            tname = f"{ccs[0]}_hsbc_regmap_srm_{t['suffix']}"
+            if df is None:
+                res = dict(status="TABLE NOT FOUND", observed=f"No table for prefixes {ccs}",
+                           fields_used="", blocks=[], avail=[])
+            else:
+                tname = f"{cc}_hsbc_regmap_srm_{t['suffix']}"
+                try:
+                    res = execute_test(t, df, cc)
+                except Exception as e:
+                    res = dict(status="ERROR", observed=f"{type(e).__name__}: {e}",
+                               fields_used="", blocks=[], avail=[])
+
+            print(f"\n[{label}] TC {t['tc']:>3} | {tname} | {res['status']}")
+            print(f"   {res['observed']}")
+            if res["status"] == "COLUMN NOT FOUND":
+                print(f"   available columns: {res['avail']}")
+            if SHOW_DETAILS:
+                for title, tbl in res["blocks"]:
+                    print(f"   --- {title} ---")
+                    print(tbl.head(TOP_N_PRINT).to_string(index=False))
+
+            summary.append({"Country": label, "Test Case": t["tc"], "Group": t["grp"],
+                            "Table": tname, "Resolved Fields": res["fields_used"],
+                            "Status": res["status"], "Observed Outcome": res["observed"]})
+            details[(label, t["tc"])] = res["blocks"]
+    return pd.DataFrame(summary), details
+
+# ---------------------------------------------------------------------
+# 8. EXPORT TO EXCEL (summary + one detail sheet per test)
+# ---------------------------------------------------------------------
+def export_excel(summary_df, details, path=None):
+    path = path or f"RegMap_Test_Results_{datetime.now():%Y%m%d_%H%M}.xlsx"
+    with pd.ExcelWriter(path, engine="openpyxl") as xw:
+        summary_df.to_excel(xw, sheet_name="Summary", index=False)
+        ws = xw.sheets["Summary"]
+        for col, w in zip("ABCDEFG", [10, 10, 8, 48, 60, 18, 120]):
+            ws.column_dimensions[col].width = w
+        for (label, tc), blocks in details.items():
+            if not blocks:
+                continue
+            sheet, row = f"{label}_TC{tc}"[:31], 0
+            for title, tbl in blocks:
+                pd.DataFrame({title: []}).to_excel(xw, sheet_name=sheet, startrow=row, index=False)
+                tbl.to_excel(xw, sheet_name=sheet, startrow=row + 1, index=False)
+                row += len(tbl) + 4
+    print(f"\nSaved: {path}")
+    return path
+
+# ---------------------------------------------------------------------
+# 9. GO
+# ---------------------------------------------------------------------
+summary_df, details = run_all()
+export_excel(summary_df, details)
+summary_df[["Country", "Test Case", "Table", "Status"]]
